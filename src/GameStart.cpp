@@ -4,9 +4,7 @@
  SPDX-License-Identifier: AGPL-3.0-or-later
 */
 
-
 #if defined(_WIN32)
-#include <windows.h>
 #include <shlobj.h>
 #elif defined(__linux__) || defined(__APPLE__)
 #include "vdf_parser.hpp"
@@ -18,96 +16,168 @@
 #endif
 
 #include "Logger.h"
-#include "Startup.h"
-#include <Security/Init.h>
-#include <filesystem>
-#include <thread>
 #include "Options.h"
+#include "Startup.h"
 #include "Utils.h"
+#include <Security/Init.h>
+#include <chrono>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <thread>
 
 unsigned long GamePID = 0;
 #if defined(_WIN32)
-std::string QueryKey(HKEY hKey, int ID);
-std::string GetGamePath() {
-    static std::string Path;
+std::wstring QueryKey(HKEY hKey, int ID);
+std::filesystem::path GetGamePath() {
+    static std::filesystem::path Path;
     if (!Path.empty())
-        return Path;
+        return Path.wstring();
 
-    HKEY hKey;
-    LPCTSTR sk = "Software\\BeamNG\\BeamNG.drive";
-    LONG openRes = RegOpenKeyEx(HKEY_CURRENT_USER, sk, 0, KEY_ALL_ACCESS, &hKey);
-    if (openRes != ERROR_SUCCESS) {
-        fatal("Please launch the game at least once!");
+    if (options.user_path) {
+        if (std::filesystem::exists(options.user_path)) {
+            Path = options.user_path;
+            debug(L"Using custom user folder path: " + Path.wstring());
+        } else
+            warn(L"Invalid or non-existent path (" + Utils::ToWString(options.user_path) + L") specified using --user-path, skipping");
     }
-    Path = QueryKey(hKey, 4);
 
-    if (Path.empty()) {
-        Path = "";
-        char appDataPath[MAX_PATH];
-        HRESULT result = SHGetFolderPathA(NULL, CSIDL_LOCAL_APPDATA, NULL, 0, appDataPath);
-        if (SUCCEEDED(result)) {
-            Path = appDataPath;
+    if (const auto startupIniPath = std::filesystem::path(GetGameDir()) / "startup.ini"; exists(startupIniPath)) {
+
+        if (std::ifstream startupIni(startupIniPath); startupIni.is_open()) {
+            std::string contents((std::istreambuf_iterator(startupIni)), std::istreambuf_iterator<char>());
+            startupIni.close();
+
+            auto ini = Utils::ParseINI(contents);
+            if (ini.empty()) 
+                warn("Failed to parse startup.ini");
+            else
+                debug("Successfully parsed startup.ini");
+
+            std::wstring userPath;
+            if (ini.contains("filesystem") && std::get<std::map<std::string, std::string>>(ini["filesystem"]).contains("UserPath"))
+                userPath = Utils::ToWString(std::get<std::map<std::string, std::string>>(ini["filesystem"])["UserPath"]);
+
+            if (!userPath.empty() && Path.empty())
+                if (userPath = Utils::ExpandEnvVars(userPath); std::filesystem::exists(userPath)) {
+                    Path = userPath;
+                    debug(L"Using custom user folder path from startup.ini: " + Path.wstring());
+                } else
+                    warn(L"Found custom user folder path (" + userPath + L") in startup.ini but it doesn't exist, skipping");
         }
 
         if (Path.empty()) {
-            fatal("Cannot get Local Appdata directory");
-        }
+            wchar_t* appDataPath = new wchar_t[MAX_PATH];
+            HRESULT result = SHGetFolderPathW(NULL, CSIDL_LOCAL_APPDATA, NULL, 0, appDataPath);
 
-        Path += "\\BeamNG.drive\\";
+            if (!SUCCEEDED(result)) {
+                fatal("Cannot get Local Appdata directory");
+            }
+
+            auto BeamNGAppdataPath = std::filesystem::path(appDataPath) / "BeamNG";
+
+            if (const auto beamngIniPath = BeamNGAppdataPath / "BeamNG.Drive.ini"; exists(beamngIniPath)) {
+                if (std::ifstream beamngIni(beamngIniPath); beamngIni.is_open()) {
+                    std::string contents((std::istreambuf_iterator(beamngIni)), std::istreambuf_iterator<char>());
+                    beamngIni.close();
+
+                    auto ini = Utils::ParseINI(contents);
+                    if (ini.empty())
+                        warn("Failed to parse BeamNG.Drive.ini");
+                    else
+                        debug("Successfully parsed BeamNG.Drive.ini");
+
+                    std::wstring userPath;
+
+                    if (ini.contains("userFolder")) {
+                        userPath = Utils::ToWString(std::get<std::string>(ini["userFolder"]));
+                        userPath.erase(0, userPath.find_first_not_of(L" \t"));
+
+                    }
+
+                    if (!userPath.empty() && Path.empty())
+                        if (userPath = std::filesystem::path(Utils::ExpandEnvVars(userPath)); std::filesystem::exists(userPath)) {
+                            Path = userPath;
+                            debug(L"Using custom user folder path from BeamNG.Drive.ini: " + Path.wstring());
+                        } else
+                            warn(L"Found custom user folder path (" + userPath + L") in BeamNG.Drive.ini but it doesn't exist, skipping");
+                }
+            }
+
+            if (Path.empty()) {
+                Path = BeamNGAppdataPath / "BeamNG.drive";
+            }
+
+            delete[] appDataPath;
+        }
     }
 
     std::string Ver = CheckVer(GetGameDir());
     Ver = Ver.substr(0, Ver.find('.', Ver.find('.') + 1));
-    Path += Ver + "\\";
+    Path /= Utils::ToWString("current");
     return Path;
 }
 #elif defined(__linux__)
-std::string GetGamePath() {
+std::filesystem::path GetGamePath() {
     // Right now only steam is supported
     struct passwd* pw = getpwuid(getuid());
     std::string homeDir = pw->pw_dir;
 
-    std::string Path = homeDir + "/.local/share/BeamNG.drive/";
+    std::string Path = homeDir + "/.local/share/BeamNG/BeamNG.drive/";
     std::string Ver = CheckVer(GetGameDir());
     Ver = Ver.substr(0, Ver.find('.', Ver.find('.') + 1));
-    Path += Ver + "/";
+    Path += "current/";
     return Path;
 }
 #elif defined(__APPLE__)
-std::string GetGamePath() {
-    std::string BottlePath = GetBottlePath();
-    std::string Path = BottlePath + "/drive_c/users/crossover/AppData/Local/BeamNG.drive/";
-    std::string Ver = CheckVer(GetGameDir());
-    Ver = Ver.substr(0, Ver.find('.', Ver.find('.') + 1));
-    Path += Ver + "/";
+std::filesystem::path GetGamePath() {
+    struct passwd* pw = getpwuid(getuid());
+    std::string homeDir = pw->pw_dir;
+    // New path structure for newer BeamNG versions: ~/drive_c/users/crossover/AppData/Local/BeamNG/BeamNG.drive/current
+    std::filesystem::path Path = std::filesystem::path(homeDir) / "drive_c/users/crossover/AppData/Local/BeamNG/BeamNG.drive/current";
     return Path;
 }
 #endif
 
 #if defined(_WIN32)
-void StartGame(std::string Dir) {
+void StartGame(std::wstring Dir) {
     BOOL bSuccess = FALSE;
     PROCESS_INFORMATION pi;
-    STARTUPINFO si = { 0 };
+    STARTUPINFOW si = { 0 };
     si.cb = sizeof(si);
-    std::string BaseDir = Dir; //+"\\Bin64";
+    std::wstring BaseDir = Dir; //+"\\Bin64";
     // Dir += R"(\Bin64\BeamNG.drive.x64.exe)";
-    Dir += "\\BeamNG.drive.exe";
-    std::string gameArgs = "";
+    Dir += L"\\BeamNG.drive.exe";
+    std::wstring gameArgs = L"";
 
     for (int i = 0; i < options.game_arguments_length; i++) {
-        gameArgs += " ";
-        gameArgs += options.game_arguments[i];
+        gameArgs += L" ";
+        gameArgs += Utils::ToWString(options.game_arguments[i]);
     }
 
-    bSuccess = CreateProcessA(nullptr, (LPSTR)(Dir + gameArgs).c_str(), nullptr, nullptr, TRUE, 0, nullptr, BaseDir.c_str(), &si, &pi);
+    debug(L"BeamNG executable path: " + Dir);
+
+    bSuccess = CreateProcessW(nullptr, (wchar_t*)(Dir + gameArgs).c_str(), nullptr, nullptr, TRUE, 0, nullptr, BaseDir.c_str(), &si, &pi);
     if (bSuccess) {
         info("Game Launched!");
         GamePID = pi.dwProcessId;
         WaitForSingleObject(pi.hProcess, INFINITE);
         error("Game Closed! launcher closing soon");
     } else {
-        error("Failed to Launch the game! launcher closing soon");
+        std::string err = "";
+
+        DWORD dw = GetLastError();
+        LPVOID lpErrorMsgBuffer;
+
+        if (FormatMessage(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, NULL, dw,
+                MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT), (LPTSTR)&lpErrorMsgBuffer, 0, nullptr)
+            == 0) {
+            err = "Unknown error code: " + std::to_string(dw);
+        } else {
+            err = "Error " + std::to_string(dw) + ": " + (char*)lpErrorMsgBuffer;
+        }
+
+        error("Failed to Launch the game! launcher closing soon. " + err);
     }
     std::this_thread::sleep_for(std::chrono::seconds(5));
     exit(2);
@@ -143,6 +213,14 @@ void StartGame(std::string Dir) {
 }
 
 #elif defined(__APPLE__)
+namespace {
+bool IsMacOSBeamNgWineProcessRunning() {
+    auto [out, rawStatus] = Utils::runCommand("pgrep -f 'BeamNG.drive' 2>/dev/null");
+    (void)rawStatus;
+    return !Utils::Trim(out).empty();
+}
+} // namespace
+
 void StartGame(std::string Dir) {
     extern char **environ;
     int status;
@@ -209,8 +287,8 @@ void StartGame(std::string Dir) {
         argv.push_back(bottlePath.c_str());
     } else {
         spawnWineExecutable = options.wine_executable;
-        std::string wineprefix = "WINEPREFIX=" + bottlePath.string();
-        argv.push_back(wineprefix.c_str());
+        std::string winePrefixPath = bottlePath.string();
+        setenv("WINEPREFIX", winePrefixPath.c_str(), 1);
         argv.push_back(spawnWineExecutable.c_str());
     }
 
@@ -233,7 +311,32 @@ void StartGame(std::string Dir) {
         error("Failed to launch the game! Launcher will now exit.");
         return;
     }
+
+    const auto spawnTime = std::chrono::steady_clock::now();
     waitpid(pid, &status, 0);
+    const auto waitDuration = std::chrono::steady_clock::now() - spawnTime;
+
+    // CrossOver/Wine often exits soon after spawning the Windows game, while BeamNG keeps running in
+    // another process. Waiting only on `pid` would tear down the launcher (and proxy) immediately.
+    if (IsMacOSBeamNgWineProcessRunning()) {
+        debug("Wine parent exited; BeamNG still running — waiting for game process…");
+        while (IsMacOSBeamNgWineProcessRunning()) {
+            std::this_thread::sleep_for(std::chrono::seconds(2));
+        }
+    } else if (waitDuration < std::chrono::minutes(2)) {
+        const auto graceUntil = std::chrono::steady_clock::now() + std::chrono::seconds(45);
+        while (std::chrono::steady_clock::now() < graceUntil) {
+            if (IsMacOSBeamNgWineProcessRunning()) {
+                debug("BeamNG detected after wrapper exit; waiting for game process…");
+                while (IsMacOSBeamNgWineProcessRunning()) {
+                    std::this_thread::sleep_for(std::chrono::seconds(2));
+                }
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(400));
+        }
+    }
+
     info("Game closed! Launcher will now exit.");
 
     std::this_thread::sleep_for(std::chrono::seconds(5));
@@ -241,7 +344,7 @@ void StartGame(std::string Dir) {
 }
 #endif
 
-void InitGame(const std::string& Dir) {
+void InitGame(const beammp_fs_string& Dir) {
     if (!options.no_launch) {
         std::thread Game(StartGame, Dir);
         Game.detach();

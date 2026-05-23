@@ -22,4 +22,12 @@
 
 #define ZeroMemory(mem, len) memset(mem, 0, len)
 
+#ifdef _WIN32
+#include <winsock2.h>
+#define WSAEWOULDBLOCK WSABASEERR + 35
+#define WSAEINPROGRESS WSABASEERR + 36
+#else
+#include <errno.h>
+#endif
+
 #endif
