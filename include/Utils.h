@@ -18,16 +18,14 @@
 #include <string>
 #include <variant>
 #include <vector>
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <cstring>
 #include <stdexcept>
-#if defined(__linux__)
-#include <sys/socket.h>
-#include "linuxfixes.h"
-#else
-#include <winsock2.h>
-#include <ws2tcpip.h>
+#if defined(__APPLE__)
+#include <cstdio>
+#include <memory>
 #endif
 
 #ifdef _WIN32
@@ -36,12 +34,15 @@
 #define beammp_wide(str) L##str
 #define beammp_stdout std::wcout
 #define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
 #include <windows.h>
 #else
 #define beammp_fs_string std::string
 #define beammp_fs_char char
 #define beammp_wide(str) str
 #define beammp_stdout std::cout
+#include "linuxfixes.h"
+#include <sys/socket.h>
 #endif
 
 #include "Logger.h"
@@ -61,6 +62,34 @@ namespace Utils {
             Val.push_back(s);
         return Val;
     }
+
+    inline std::string ToLower(const std::string& str) {
+        std::string lowerStr = str;
+        std::transform(lowerStr.begin(), lowerStr.end(), lowerStr.begin(), ::tolower);
+        return lowerStr;
+    }
+
+    inline std::string Trim(const std::string& s) {
+        auto start = s.find_first_not_of(" \t\n\r");
+        auto end = s.find_last_not_of(" \t\n\r");
+        return (start == std::string::npos) ? "" : s.substr(start, end - start + 1);
+    }
+
+#if defined(__APPLE__)
+    inline std::pair<std::string, int> runCommand(const char* cmd) {
+        std::array<char, 128> buffer;
+        std::string result;
+        std::unique_ptr<FILE, decltype(&pclose)> pipe(popen(cmd, "r"), pclose);
+        if (!pipe) {
+            throw std::runtime_error("failed to run popen()");
+        }
+        while (fgets(buffer.data(), static_cast<int>(buffer.size()), pipe.get()) != nullptr) {
+            result += buffer.data();
+        }
+        int returnCode = pclose(pipe.release());
+        return { result, returnCode };
+    }
+#endif
     inline std::string ExpandEnvVars(const std::string& input) {
         std::string result;
         std::regex envPattern(R"(%([^%]+)%|\$([A-Za-z_][A-Za-z0-9_]*)|\$\{([^}]+)\})");
@@ -302,11 +331,11 @@ namespace Utils {
         }
     }
 
-    template<typename T>
+    template <typename T>
     inline std::vector<char> PrependHeader(const T& data) {
         std::vector<char> size_buffer(4);
-        uint32_t len = data.size();
-        std::memcpy(size_buffer.data(), &len, 4);
+        const uint32_t len = static_cast<uint32_t>(data.size());
+        std::memcpy(size_buffer.data(), &len, sizeof(len));
         std::vector<char> buffer;
         buffer.reserve(size_buffer.size() + data.size());
         buffer.insert(buffer.begin(), size_buffer.begin(), size_buffer.end());
@@ -316,23 +345,40 @@ namespace Utils {
 
     inline uint32_t RecvHeader(SOCKET socket) {
         std::array<uint8_t, sizeof(uint32_t)> header_buffer {};
-        auto n = recv(socket, reinterpret_cast<char*>(header_buffer.data()), header_buffer.size(), MSG_WAITALL);
+#if defined(_WIN32)
+        const auto n = recv(socket, reinterpret_cast<char*>(header_buffer.data()), static_cast<int>(header_buffer.size()), MSG_WAITALL);
+        if (n < 0) {
+            throw std::runtime_error("recv() of header failed: " + std::to_string(WSAGetLastError()));
+        }
+#else
+        const auto n = recv(static_cast<int>(socket), reinterpret_cast<char*>(header_buffer.data()), header_buffer.size(), MSG_WAITALL);
         if (n < 0) {
             throw std::runtime_error(std::string("recv() of header failed: ") + std::strerror(errno));
-        } else if (n == 0) {
+        }
+#endif
+        if (n == 0) {
             throw std::runtime_error("Game disconnected");
         }
-        return *reinterpret_cast<uint32_t*>(header_buffer.data());
+        uint32_t len = 0;
+        std::memcpy(&len, header_buffer.data(), sizeof(len));
+        return len;
     }
 
-    /// Throws!!!
     inline void ReceiveFromGame(SOCKET socket, std::vector<char>& out_data) {
-        auto header = RecvHeader(socket);
+        const auto header = RecvHeader(socket);
         out_data.resize(header);
-        auto n = recv(socket, reinterpret_cast<char*>(out_data.data()), out_data.size(), MSG_WAITALL);
+#if defined(_WIN32)
+        const auto n = recv(socket, reinterpret_cast<char*>(out_data.data()), static_cast<int>(out_data.size()), MSG_WAITALL);
+        if (n < 0) {
+            throw std::runtime_error("recv() of data failed: " + std::to_string(WSAGetLastError()));
+        }
+#else
+        const auto n = recv(static_cast<int>(socket), out_data.data(), out_data.size(), MSG_WAITALL);
         if (n < 0) {
             throw std::runtime_error(std::string("recv() of data failed: ") + std::strerror(errno));
-        } else if (n == 0) {
+        }
+#endif
+        if (n == 0) {
             throw std::runtime_error("Game disconnected");
         }
     }

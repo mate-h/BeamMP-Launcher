@@ -6,9 +6,14 @@
 
 #pragma once
 #include <string>
+#include "Utils.h"
 void PreGame(const beammp_fs_string& GamePath);
 std::string CheckVer(const std::filesystem::path& path);
 void InitGame(const beammp_fs_string& Dir);
 beammp_fs_string GetGameDir();
+#if defined(__APPLE__) 
+std::string GetBottlePath();
+std::string GetBottleName();
+#endif
 void LegitimacyCheck();
 void CheckLocalKey();

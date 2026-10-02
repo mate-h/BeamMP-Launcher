@@ -7,11 +7,12 @@
 #include "Network/network.hpp"
 #include "Utils.h"
 #include <memory>
+#include <vector>
 #include <zlib.h>
 #if defined(_WIN32)
 #include <winsock2.h>
 #include <ws2tcpip.h>
-#elif defined(__linux__)
+#elif defined(__linux__) || defined(__APPLE__)
 #include "linuxfixes.h"
 #include <arpa/inet.h>
 #include <cstring>
@@ -22,7 +23,6 @@
 #endif
 
 #include "Logger.h"
-#include "Options.h"
 #include <charconv>
 #include <mutex>
 #include <string>
@@ -57,9 +57,20 @@ void GameSend(std::string_view Data) {
     }
     static std::mutex Lock;
     std::scoped_lock Guard(Lock);
-    auto ToSend = Utils::PrependHeader<std::string_view>(Data);
-    auto Result = send(CSocket, ToSend.data(), ToSend.size(), 0);
-    if (Result < 0) {
+    if (TCPTerminate || !GConnected || CSocket == -1)
+        return;
+#ifdef DEBUG
+    if (Data.size() > 1000) {
+        debug("Launcher -> game (" + std::to_string(Data.size()) + ")");
+    }
+#endif
+    auto to_send = Utils::PrependHeader(Data);
+#if defined(_WIN32)
+    const auto result = send(CSocket, to_send.data(), static_cast<int>(to_send.size()), 0);
+#else
+    const auto result = send(static_cast<int>(CSocket), to_send.data(), to_send.size(), 0);
+#endif
+    if (result < 0) {
         error("(Game) send failed with error: " + std::to_string(WSAGetLastError()));
     }
 }
@@ -172,9 +183,17 @@ SOCKET SetupListener() {
     return GSocket;
 }
 void AutoPing() {
+    int pingCount = 0;
     while (!Terminate) {
         ServerSend("p", false);
         PingStart = std::chrono::high_resolution_clock::now();
+        pingCount++;
+        if (pingCount == 1) {
+            info("AutoPing: Started, ClientID=" + std::to_string(ClientID) + ", UDPSock=" + std::to_string(UDPSock));
+        }
+        if (pingCount % 10 == 0) {
+            info("AutoPing: Sent " + std::to_string(pingCount) + " ping requests, current ping=" + std::to_string(ping) + "ms");
+        }
         std::this_thread::sleep_for(std::chrono::seconds(1));
     }
 }
@@ -185,6 +204,12 @@ void ParserAsync(std::string_view Data) {
     char Code = Data.at(0), SubCode = 0;
     if (Data.length() > 1)
         SubCode = Data.at(1);
+    
+    // Debug logging for important messages
+    if (Code == 'p' || Code == 'M' || Code == 'S') {
+        info("ParserAsync received message: Code='" + std::string(1, Code) + "', Data length=" + std::to_string(Data.length()) + ", Data preview='" + std::string(Data.substr(0, std::min(size_t(50), Data.length()))) + "'");
+    }
+    
     switch (Code) {
     case 'p':
         PingEnd = std::chrono::high_resolution_clock::now();
@@ -192,10 +217,12 @@ void ParserAsync(std::string_view Data) {
             ping = 0;
         else
             ping = int(std::chrono::duration_cast<std::chrono::milliseconds>(PingEnd - PingStart).count());
+        info("Ping updated: " + std::to_string(ping) + "ms");
         return;
     case 'M':
         MStatus = Data;
         UlStatus = "Uldone";
+        info("MStatus updated: " + std::string(MStatus.substr(0, std::min(size_t(100), MStatus.length()))));
         return;
     case 'U':
         magic = Data.substr(1);
@@ -244,12 +271,7 @@ void TCPGameServer(const std::string& IP, int Port) {
             NetMainThread = std::make_unique<std::thread>(NetMain, IP, Port);
             CServer = false;
         }
-        int32_t Size, Rcv;
-        int Temp;
-        char Header[10] = { 0 };
-        std::vector<char> data {};
-
-        // Read byte by byte until '>' is rcved then get the size and read based on it
+        std::vector<char> data;
         do {
             try {
                 Utils::ReceiveFromGame(CSocket, data);

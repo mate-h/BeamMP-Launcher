@@ -14,7 +14,8 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <shellapi.h>
-#elif defined(__linux__)
+#elif defined(__linux__) || defined(__APPLE__)
+#include "linuxfixes.h"
 #include <cstring>
 #include <errno.h>
 #include <netdb.h>
@@ -25,9 +26,12 @@
 #include <unistd.h>
 #endif
 
+#if defined(__APPLE__)
+#include <arpa/inet.h>
+#endif
+
 #include "Logger.h"
 #include "Startup.h"
-#include <charconv>
 #include <nlohmann/json.hpp>
 #include <set>
 #include <thread>
@@ -35,6 +39,7 @@
 #include "Options.h"
 
 #include <future>
+#include <vector>
 
 extern int TraceBack;
 std::set<std::string>* ConfList = nullptr;
@@ -186,10 +191,14 @@ std::mutex sendMutex;
 
 void CoreSend(std::string data) {
     std::lock_guard lock(sendMutex);
-    
+
     if (CoreSocket != -1) {
-        auto ToSend = Utils::PrependHeader(data);
-        int res = send(CoreSocket, ToSend.data(), ToSend.size(), 0);
+        auto to_send = Utils::PrependHeader(data);
+#if defined(_WIN32)
+        const int res = send(CoreSocket, to_send.data(), static_cast<int>(to_send.size()), 0);
+#else
+        const auto res = send(static_cast<int>(CoreSocket), to_send.data(), to_send.size(), 0);
+#endif
         if (res < 0) {
             debug("(Core) send failed with error: " + std::to_string(WSAGetLastError()));
         }
@@ -359,9 +368,7 @@ void Parse(std::string Data, SOCKET CSocket) {
 }
 void GameHandler(SOCKET Client) {
     CoreSocket = Client;
-    std::vector<char> data{};
-    int Temp;
-    char Header[10] = { 0 };
+    std::vector<char> data;
     do {
         try {
             Utils::ReceiveFromGame(Client, data);
@@ -460,21 +467,19 @@ int Handle(EXCEPTION_POINTERS* ep) {
 
 [[noreturn]] void CoreNetwork() {
     while (true) {
-#if not defined(__MINGW32__)
+#if defined(_WIN32)
         __try {
-#endif
-
             CoreMain();
-
-#if not defined(__MINGW32__) and not defined(__linux__)
         } __except (Handle(GetExceptionInformation())) { }
-#elif not defined(__MINGW32__) and defined(__linux__)
-    }
-    catch (...) {
-        except("(Core) Code : " + std::string(strerror(errno)));
-    }
+#else
+        try {
+            CoreMain();
+        } catch (const std::exception& e) {
+            error("(Core) Exception: " + std::string(e.what()));
+        } catch (...) {
+            error("(Core) Unknown exception");
+        }
 #endif
-
         std::this_thread::sleep_for(std::chrono::seconds(1));
     }
 }
