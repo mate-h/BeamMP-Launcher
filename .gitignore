@@ -24,3 +24,4 @@ Makefile
 BeamMP-Launcher
 .DS_Store
 server
+bevy-client

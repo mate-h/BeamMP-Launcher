@@ -215,7 +215,7 @@ void StartGame(std::string Dir) {
 #elif defined(__APPLE__)
 namespace {
 bool IsMacOSBeamNgWineProcessRunning() {
-    auto [out, rawStatus] = Utils::runCommand("pgrep -f 'BeamNG.drive' 2>/dev/null");
+    auto [out, rawStatus] = Utils::runCommand("pgrep -f 'BeamNG.drive.x64.exe' 2>/dev/null");
     (void)rawStatus;
     return !Utils::Trim(out).empty();
 }
@@ -298,18 +298,24 @@ void StartGame(std::string Dir) {
     }
     argv.push_back(nullptr);
 
-    // Lancement du processus
     pid_t pid;
     posix_spawn_file_actions_t spawn_actions;
+    posix_spawnattr_t spawnattr;
     posix_spawn_file_actions_init(&spawn_actions);
+    posix_spawnattr_init(&spawnattr);
     posix_spawn_file_actions_addclose(&spawn_actions, STDOUT_FILENO);
     posix_spawn_file_actions_addclose(&spawn_actions, STDERR_FILENO);
+    // CoreNetwork may already be listening on the launcher port; prevent Wine from inheriting sockets.
+    posix_spawnattr_setflags(&spawnattr, POSIX_SPAWN_CLOEXEC_DEFAULT);
 
-    int result = posix_spawn(&pid, spawnWineExecutable.c_str(), &spawn_actions, nullptr,
+    int result = posix_spawn(&pid, spawnWineExecutable.c_str(), &spawn_actions, &spawnattr,
                              const_cast<char**>(argv.data()), environ);
+    posix_spawnattr_destroy(&spawnattr);
+    posix_spawn_file_actions_destroy(&spawn_actions);
     if (result != 0) {
         error("Failed to launch the game! Launcher will now exit.");
-        return;
+        std::this_thread::sleep_for(std::chrono::seconds(5));
+        exit(1);
     }
 
     const auto spawnTime = std::chrono::steady_clock::now();
