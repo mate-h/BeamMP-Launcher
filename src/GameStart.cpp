@@ -344,9 +344,16 @@ void StartGame(std::string Dir) {
         argStorage.emplace_back("--");
         argStorage.emplace_back("--launch");
     }
+    bool gpuDrivenChosen = false;
     for (int i = 0; i < options.game_arguments_length; i++) {
         argStorage.emplace_back(options.game_arguments[i]);
+        if (std::string(options.game_arguments[i]).find("gfxgpudriven") != std::string::npos)
+            gpuDrivenChosen = true;
     }
+    // Under CrossOver's D3D12 (0.40.6) GPU-driven multi-draw fails ("failed to create draw-indexed command
+    // signature" thousands of times a second) and the game can die; turn it off unless the user chose.
+    if (!gpuDrivenChosen)
+        argStorage.emplace_back("-nogfxgpudriven");
 
     std::vector<const char*> argv;
     for (const auto& arg : argStorage) {
@@ -354,7 +361,9 @@ void StartGame(std::string Dir) {
     }
     argv.push_back(nullptr);
 
-    std::string launchLog = "Launching: " + argStorage[0] + " --bottle " + bottleName + " " + executable.filename().string();
+    std::string launchLog = "Launching:";
+    for (const auto& arg : argStorage)
+        launchLog += " " + arg;
     info(launchLog);
 
     pid_t pid;
