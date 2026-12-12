@@ -6,6 +6,7 @@
 
 
 #pragma once
+#include <atomic>
 #include <filesystem>
 #include <string>
 
@@ -37,6 +38,7 @@ extern std::string Branch;
 extern std::filesystem::path CachingDirectory;
 extern bool deleteDuplicateMods;
 extern bool TCPTerminate;
+extern std::atomic<bool> GameCoreConnected;
 extern std::string LastIP;
 extern std::string MStatus;
 extern std::string UlStatus;

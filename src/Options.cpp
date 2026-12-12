@@ -133,7 +133,7 @@ void InitOptions(int argc, const char *argv[], Options &options) {
 #if defined(__APPLE__)
                 "\t--bottle <bottle>        Name of the CrossOver Bottle where the game is located in. Only works for CrossOver Bottles.\n"
                 "\t--bottle-path <path>     Path to the Bottle where the game is located in.\n"
-                "\t--wine <path>            Path to the wine executable, by default the wine executable of CrossOver is used.\n"
+                "\t--wine <path>            Path to CrossOver cxstart or wine (default: cxstart from CrossOver.app).\n"
                 "\tWARNING: The bottle-path and bottle options cannot be used at the same time.\n"
 #endif
                 "\t--user-path <path>   Path to BeamNG's User Path\n"

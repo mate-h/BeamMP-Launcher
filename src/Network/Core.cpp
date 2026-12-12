@@ -8,6 +8,7 @@
 #include "Network/network.hpp"
 #include "Security/Init.h"
 #include "Utils.h"
+#include <atomic>
 #include <cstdlib>
 #include <regex>
 #if defined(_WIN32)
@@ -44,6 +45,7 @@
 extern int TraceBack;
 std::set<std::string>* ConfList = nullptr;
 bool TCPTerminate = false;
+std::atomic<bool> GameCoreConnected { false };
 bool Terminate = false;
 bool LoginAuth = false;
 std::string Username = "";
@@ -368,6 +370,7 @@ void Parse(std::string Data, SOCKET CSocket) {
 }
 void GameHandler(SOCKET Client) {
     CoreSocket = Client;
+    GameCoreConnected = true;
     std::vector<char> data;
     do {
         try {
@@ -378,6 +381,7 @@ void GameHandler(SOCKET Client) {
             break;
         }
     } while (true);
+    GameCoreConnected = false;
     debug("(Core) Connection closing");
     NetReset();
     KillSocket(Client);

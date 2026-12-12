@@ -28,6 +28,23 @@ static size_t CurlWriteCallback(void* contents, size_t size, size_t nmemb, void*
     return size * nmemb;
 }
 
+// macOS: the vcpkg-built libcurl has no usable default CA bundle ("unable to get local issuer certificate" on
+// backend.beammp.com and auth.beammp.com), and /etc/ssl/cert.pem lacks their issuer too; Homebrew's ca-certificates
+// bundle verifies them. The first bundle that exists is used.
+static void SetCA(CURL* curl) {
+#ifdef __APPLE__
+    static const char* bundle = [] {
+        for (const char* p : { "/opt/homebrew/etc/ca-certificates/cert.pem", "/usr/local/etc/ca-certificates/cert.pem",
+                 "/etc/ssl/cert.pem" })
+            if (std::filesystem::exists(p))
+                return p;
+        return (const char*)nullptr;
+    }();
+    if (bundle)
+        curl_easy_setopt(curl, CURLOPT_CAINFO, bundle);
+#endif
+}
+
 bool HTTP::isDownload = false;
 std::string HTTP::Get(const std::string& IP) {
     std::string Ret;
@@ -36,6 +53,7 @@ std::string HTTP::Get(const std::string& IP) {
         CURLcode res;
         char errbuf[CURL_ERROR_SIZE];
         curl_easy_setopt(curl, CURLOPT_URL, IP.c_str());
+        SetCA(curl);
         curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, CurlWriteCallback);
         curl_easy_setopt(curl, CURLOPT_WRITEDATA, (void*)&Ret);
         curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 120); // seconds
@@ -62,6 +80,7 @@ std::string HTTP::Post(const std::string& IP, const std::string& Fields) {
         CURLcode res;
         char errbuf[CURL_ERROR_SIZE];
         curl_easy_setopt(curl, CURLOPT_URL, IP.c_str());
+        SetCA(curl);
         curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, CurlWriteCallback);
         curl_easy_setopt(curl, CURLOPT_WRITEDATA, (void*)&Ret);
         curl_easy_setopt(curl, CURLOPT_POST, 1);

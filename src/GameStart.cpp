@@ -25,7 +25,9 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <sstream>
 #include <thread>
+#include "Network/network.hpp"
 
 unsigned long GamePID = 0;
 #if defined(_WIN32)
@@ -130,11 +132,12 @@ std::filesystem::path GetGamePath() {
 }
 #elif defined(__APPLE__)
 std::filesystem::path GetGamePath() {
+    const std::string bottle = GetBottlePath();
+    if (!bottle.empty()) {
+        return std::filesystem::path(bottle) / "drive_c/users/crossover/AppData/Local/BeamNG/BeamNG.drive/current";
+    }
     struct passwd* pw = getpwuid(getuid());
-    std::string homeDir = pw->pw_dir;
-    // New path structure for newer BeamNG versions: ~/drive_c/users/crossover/AppData/Local/BeamNG/BeamNG.drive/current
-    std::filesystem::path Path = std::filesystem::path(homeDir) / "drive_c/users/crossover/AppData/Local/BeamNG/BeamNG.drive/current";
-    return Path;
+    return std::filesystem::path(pw->pw_dir) / "drive_c/users/crossover/AppData/Local/BeamNG/BeamNG.drive/current";
 }
 #endif
 
@@ -226,9 +229,27 @@ void StartGame(std::string Dir) {
 #elif defined(__APPLE__)
 namespace {
 bool IsMacOSBeamNgWineProcessRunning() {
-    auto [out, rawStatus] = Utils::runCommand("pgrep -f 'BeamNG.drive.x64.exe' 2>/dev/null");
-    (void)rawStatus;
-    return !Utils::Trim(out).empty();
+    const char* patterns[] = {
+        "BeamNG.drive.x64.exe",
+        "BeamNG.drive.exe",
+        "steamapps/common/BeamNG.drive",
+        "BeamNG.drive/Bin64",
+    };
+    for (const char* pattern : patterns) {
+        std::string cmd = "pgrep -f '";
+        cmd += pattern;
+        cmd += "' 2>/dev/null";
+        auto [out, rawStatus] = Utils::runCommand(cmd.c_str());
+        (void)rawStatus;
+        if (!Utils::Trim(out).empty()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool IsGameSessionActive() {
+    return GameCoreConnected.load() || IsMacOSBeamNgWineProcessRunning();
 }
 } // namespace
 
@@ -236,21 +257,25 @@ void StartGame(std::string Dir) {
     extern char **environ;
     int status;
 
-    std::filesystem::path executable = std::filesystem::path(Dir) / "Bin64" / "BeamNG.drive.x64.exe";
-    if (!std::filesystem::exists(executable)) {
-        error("The executable BeamNG.drive.x64.exe does not exist in folder: " + executable.string());
-        std::this_thread::sleep_for(std::chrono::seconds(5));
-        exit(1);
+    // Steam/CrossOver installs use the root launcher (same as Windows), which spawns Bin64 with --launch.
+    std::filesystem::path executable = std::filesystem::path(Dir) / "BeamNG.drive.exe";
+    bool steamStyleLaunch = std::filesystem::exists(executable);
+    if (!steamStyleLaunch) {
+        executable = std::filesystem::path(Dir) / "Bin64" / "BeamNG.drive.x64.exe";
+        if (!std::filesystem::exists(executable)) {
+            error("Neither BeamNG.drive.exe nor Bin64/BeamNG.drive.x64.exe exists in: " + Dir);
+            std::this_thread::sleep_for(std::chrono::seconds(5));
+            exit(1);
+        }
     }
 
-    std::vector<const char*> argv;
-    std::filesystem::path spawnWineExecutable;
-    std::filesystem::path bottlePath = std::filesystem::path(GetBottlePath());
+    std::filesystem::path crossoverLauncher;
+    const std::string bottlePrefix = GetBottlePath();
+    const std::string bottleName = GetBottleName();
 
     if (options.wine_executable.empty()) {
         auto mdfindCmd = Utils::runCommand("mdfind kMDItemCFBundleIdentifier = 'com.codeweavers.CrossOver'");
         std::string mdfindPaths = mdfindCmd.first;
-        debug("Shared path: " + mdfindPaths);
         if (mdfindCmd.second != 0) {
             error("Failed to detect CrossOver directory. Please ensure CrossOver is installed on your Mac.");
             std::this_thread::sleep_for(std::chrono::seconds(5));
@@ -258,28 +283,14 @@ void StartGame(std::string Dir) {
         }
         std::istringstream stream(mdfindPaths);
         std::string line;
-        std::vector<std::string> paths;
-        while (std::getline(stream, line)) {
-            debug("Line: " + line);
-            paths.push_back(line);
-        }
-        if (paths.empty()) {
-            error("No CrossOver.app found.");
-            std::this_thread::sleep_for(std::chrono::seconds(5));
-            exit(1);
-        }
-        if (paths.size() > 1) {
-            debug("Multiple paths found for CrossOver:");
-        }
         std::filesystem::path crossoverPath;
         int crossOverCount = 0;
-        for (const auto& p : paths) {
-            debug("Found path for CrossOver: " + p);
-            if (p.find("CrossOver.app") != std::string::npos) {
-                crossoverPath = std::filesystem::path(p);
+        while (std::getline(stream, line)) {
+            if (line.find("CrossOver.app") != std::string::npos) {
+                crossoverPath = std::filesystem::path(line);
                 crossOverCount++;
                 if (crossOverCount > 1) {
-                    error("Multiple CrossOver.app found. Please specify the path to the wine executable using the --wine option.");
+                    error("Multiple CrossOver.app found. Please pass --wine with the path to cxstart or wine.");
                     std::this_thread::sleep_for(std::chrono::seconds(5));
                     exit(1);
                 }
@@ -290,72 +301,90 @@ void StartGame(std::string Dir) {
             std::this_thread::sleep_for(std::chrono::seconds(5));
             exit(1);
         }
-        debug("Selected CrossOver path: " + crossoverPath.string());
-
-        spawnWineExecutable = crossoverPath / "Contents" / "SharedSupport" / "CrossOver" / "bin" / "wine";
-        argv.push_back(spawnWineExecutable.c_str());
-        argv.push_back("--bottle");
-        argv.push_back(bottlePath.c_str());
+        crossoverLauncher = crossoverPath / "Contents" / "SharedSupport" / "CrossOver" / "bin" / "cxstart";
     } else {
-        spawnWineExecutable = options.wine_executable;
-        std::string winePrefixPath = bottlePath.string();
-        setenv("WINEPREFIX", winePrefixPath.c_str(), 1);
-        argv.push_back(spawnWineExecutable.c_str());
+        crossoverLauncher = options.wine_executable;
     }
 
-    argv.push_back(executable.c_str());
+    if (bottleName.empty()) {
+        error("Could not determine CrossOver bottle name. Use --bottle or --bottle-path.");
+        std::this_thread::sleep_for(std::chrono::seconds(5));
+        exit(1);
+    }
+
+    const bool usesCxstart = crossoverLauncher.filename() == "cxstart";
+    if (!usesCxstart && !bottlePrefix.empty()) {
+        setenv("WINEPREFIX", bottlePrefix.c_str(), 1);
+    }
+
+    // CoreNetwork starts on the main thread right after InitGame(); give it a moment to bind.
+    std::this_thread::sleep_for(std::chrono::seconds(2));
+
+    std::vector<std::string> argStorage;
+    argStorage.push_back(crossoverLauncher.string());
+    argStorage.push_back("--bottle");
+    argStorage.push_back(bottleName);
+    argStorage.push_back(executable.string());
+    if (steamStyleLaunch && options.game_arguments_length == 0) {
+        argStorage.emplace_back("--");
+        argStorage.emplace_back("--launch");
+    }
     for (int i = 0; i < options.game_arguments_length; i++) {
-        argv.push_back(options.game_arguments[i]);
+        argStorage.emplace_back(options.game_arguments[i]);
+    }
+
+    std::vector<const char*> argv;
+    for (const auto& arg : argStorage) {
+        argv.push_back(arg.c_str());
     }
     argv.push_back(nullptr);
+
+    std::string launchLog = "Launching: " + argStorage[0] + " --bottle " + bottleName + " " + executable.filename().string();
+    info(launchLog);
 
     pid_t pid;
     posix_spawn_file_actions_t spawn_actions;
     posix_spawnattr_t spawnattr;
     posix_spawn_file_actions_init(&spawn_actions);
     posix_spawnattr_init(&spawnattr);
-    posix_spawn_file_actions_addclose(&spawn_actions, STDOUT_FILENO);
-    posix_spawn_file_actions_addclose(&spawn_actions, STDERR_FILENO);
-    // CoreNetwork may already be listening on the launcher port; prevent Wine from inheriting sockets.
+    posix_spawn_file_actions_addchdir_np(&spawn_actions, Dir.c_str());
     posix_spawnattr_setflags(&spawnattr, POSIX_SPAWN_CLOEXEC_DEFAULT);
 
-    int result = posix_spawn(&pid, spawnWineExecutable.c_str(), &spawn_actions, &spawnattr,
+    int result = posix_spawn(&pid, crossoverLauncher.c_str(), &spawn_actions, &spawnattr,
                              const_cast<char**>(argv.data()), environ);
     posix_spawnattr_destroy(&spawnattr);
     posix_spawn_file_actions_destroy(&spawn_actions);
     if (result != 0) {
-        error("Failed to launch the game! Launcher will now exit.");
+        error(std::string("Failed to launch the game (posix_spawn): ") + std::strerror(result));
         std::this_thread::sleep_for(std::chrono::seconds(5));
         exit(1);
     }
 
-    const auto spawnTime = std::chrono::steady_clock::now();
+    info("CrossOver started (pid " + std::to_string(pid) + "). Waiting for BeamNG to connect…");
     waitpid(pid, &status, 0);
-    const auto waitDuration = std::chrono::steady_clock::now() - spawnTime;
 
-    // CrossOver/Wine often exits soon after spawning the Windows game, while BeamNG keeps running in
-    // another process. Waiting only on `pid` would tear down the launcher (and proxy) immediately.
-    if (IsMacOSBeamNgWineProcessRunning()) {
-        debug("Wine parent exited; BeamNG still running — waiting for game process…");
-        while (IsMacOSBeamNgWineProcessRunning()) {
-            std::this_thread::sleep_for(std::chrono::seconds(2));
+    const auto startupDeadline = std::chrono::steady_clock::now() + std::chrono::minutes(3);
+    bool sawGameActivity = false;
+    while (std::chrono::steady_clock::now() < startupDeadline) {
+        if (IsGameSessionActive()) {
+            sawGameActivity = true;
+            break;
         }
-    } else if (waitDuration < std::chrono::minutes(2)) {
-        const auto graceUntil = std::chrono::steady_clock::now() + std::chrono::seconds(45);
-        while (std::chrono::steady_clock::now() < graceUntil) {
-            if (IsMacOSBeamNgWineProcessRunning()) {
-                debug("BeamNG detected after wrapper exit; waiting for game process…");
-                while (IsMacOSBeamNgWineProcessRunning()) {
-                    std::this_thread::sleep_for(std::chrono::seconds(2));
-                }
-                break;
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(400));
-        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    }
+
+    if (!sawGameActivity) {
+        warn("BeamNG did not connect to the launcher within 3 minutes. "
+             "If the game window is open, keep this launcher window open. "
+             "Wine/CrossOver errors should appear above in this terminal.");
+        return;
+    }
+
+    while (IsGameSessionActive()) {
+        std::this_thread::sleep_for(std::chrono::seconds(2));
     }
 
     info("Game closed! Launcher will now exit.");
-
     std::this_thread::sleep_for(std::chrono::seconds(5));
     exit(2);
 }
